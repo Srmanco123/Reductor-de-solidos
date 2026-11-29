@@ -50,6 +50,32 @@ try:
     for f in e['fuentes']:
         m('quita', id=f['id'])
 
+    # ---------- 1b. DXF de varios bloques: lectura en paralelo ----------
+    print('1b. DXF grande (varios bloques de 32 MB): lectura en paralelo')
+    big = os.path.join(T, 'topo_GRANDE.dxf')
+    rnd = random.Random(9)
+    # malla de terreno de 600 x 600 vértices (sin vértices repetidos: ninguna cara se pierde al soldar)
+    N = 600
+    vs = [(103000 + i + 0.3 * rnd.random(), 104000 + j + 0.3 * rnd.random(), 250 + 5 * math.sin(i / 30) * math.cos(j / 40)) for i in range(N) for j in range(N)]
+    fs = [f for i in range(N - 1) for j in range(N - 1) for f in ((i * N + j, i * N + j + 1, (i + 1) * N + j + 1), (i * N + j, (i + 1) * N + j + 1, (i + 1) * N + j))]
+    with open(big, 'w', newline='\r\n') as fh:
+        fh.write('0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n')
+        fh.write(f'0\nPOLYLINE\n8\nTOPO\n66\n1\n70\n64\n71\n{len(vs)}\n72\n{len(fs)}\n')
+        for v in vs: fh.write(f'0\nVERTEX\n8\nTOPO\n10\n{v[0]:.4f}\n20\n{v[1]:.4f}\n30\n{v[2]:.4f}\n70\n192\n')
+        for f in fs: fh.write(f'0\nVERTEX\n8\nTOPO\n10\n0.0\n20\n0.0\n30\n0.0\n70\n128\n71\n{f[0] + 1}\n72\n{f[1] + 1}\n73\n{f[2] + 1}\n')
+        fh.write('0\nSEQEND\n')
+        for k in range(2000):   # 3DFACE sueltas lejos de la malla
+            x, y = 105000 + 3 * (k % 40), 106000 + 3 * (k // 40)
+            fh.write(f'0\n3DFACE\n8\nSUELTAS\n10\n{x}\n20\n{y}\n30\n100\n11\n{x + 2}\n21\n{y}\n31\n100\n12\n{x}\n22\n{y + 2}\n32\n100\n13\n{x}\n23\n{y + 2}\n33\n100\n')
+        fh.write('0\nENDSEC\n0\nEOF\n')
+    tam = os.path.getsize(big)
+    t0 = time.time()
+    m('anade', ruta=big)
+    e = m.espera(seg=1200)
+    f = [x for x in e['fuentes'] if x['nombre'] == 'topo_GRANDE.dxf'][0]
+    comprueba(tam > 64 << 20 and f['estado'] == 'listo' and f['triOrig'] == len(fs) + 2000, f"{tam / 1e6:.0f} MB leídos en {time.time() - t0:.1f} s: {f['triOrig']} de {len(fs) + 2000} triángulos")
+    m('quita', id=f['id'])
+
     # ---------- 2. .tridb de Micromine ----------
     print('2. .tridb')
     t = os.path.join(T, 'solidos.tridb')
@@ -118,6 +144,58 @@ try:
     comprueba(sueltas == 0, f'los trozos siguen cosidos tras reducir (aristas abiertas: {sueltas})')
     m('quita', id=f['id'])
 
+    # ---------- 3b. topografía con galerías y cámaras ----------
+    print('3b. Topografía: cámaras y galerías por el ancho del hueco')
+    def caja(o, s, n):
+        P, F = [], []
+        for eje in range(3):
+            for lado in (0, 1):
+                u, v = (eje + 1) % 3, (eje + 2) % 3
+                b = len(P)
+                for i in range(n + 1):
+                    for j in range(n + 1):
+                        q = [0, 0, 0]; q[eje] = o[eje] + lado * s[eje]; q[u] = o[u] + s[u] * i / n; q[v] = o[v] + s[v] * j / n
+                        P.append(q)
+                k = lambda a, c: b + a * (n + 1) + c
+                for i in range(n):
+                    for j in range(n):
+                        if lado == 0: F += [(k(i, j), k(i, j + 1), k(i + 1, j + 1)), (k(i, j), k(i + 1, j + 1), k(i + 1, j))]
+                        else: F += [(k(i, j), k(i + 1, j + 1), k(i, j + 1)), (k(i, j), k(i + 1, j), k(i + 1, j + 1))]
+        return P, F
+    t2 = os.path.join(T, 'topo_ATE.dxf')
+    with open(t2, 'w', newline='\r\n') as fh:
+        fh.write('0\nSECTION\n2\nENTITIES\n')
+        for o, s in (((102000, 103000, 200), (5, 200, 5)), ((102100, 103000, 200), (15, 30, 25)), ((102000, 103300, 200), (200, 5, 5))):
+            P, F = caja(o, s, 30)
+            fh.write(f'0\nPOLYLINE\n8\nTOPO\n66\n1\n70\n64\n71\n{len(P)}\n72\n{len(F)}\n')
+            for p in P: fh.write(f'0\nVERTEX\n8\nTOPO\n10\n{p[0]:.4f}\n20\n{p[1]:.4f}\n30\n{p[2]:.4f}\n70\n192\n')
+            for f in F: fh.write(f'0\nVERTEX\n8\nTOPO\n70\n128\n71\n{f[0] + 1}\n72\n{f[1] + 1}\n73\n{f[2] + 1}\n')
+            fh.write('0\nSEQEND\n')
+        fh.write('0\nENDSEC\n0\nEOF\n')
+    m('anade', ruta=t2)
+    e = m.espera()
+    g = [x for x in e['grupos'] if x['mina'] == 'ATE'][0]
+    comprueba(5 < g['corteAuto'] < 15, f"límite automático entre galerías (5 m) y cámaras (15 m): {g['corteAuto']:.1f} m")
+    comprueba(g['est']['denso']['triOrig'] > 0 and g['est']['poco']['triOrig'] > 0, f"caras de cámara {g['est']['denso']['triOrig']} y de galería {g['est']['poco']['triOrig']}")
+    b = m.cruda('malla', clave=g['clave'], cual='despues')
+    n = int.from_bytes(b[:4], 'little'); meta = json.loads(b[4:4 + n])
+    comprueba(any(p[3] for p in meta['piezas']) and not all(p[3] for p in meta['piezas']), 'el visor recibe piezas de las dos clases')
+    e2 = m('estado', corteTopo=50)
+    g2 = [x for x in e2['grupos'] if x['mina'] == 'ATE'][0]
+    comprueba(g2['est']['denso']['triOrig'] == 0, 'con el límite de grosor a 50 m todo es galería')
+    m('quita', id=[f for f in e['fuentes'] if f['nombre'] == 'topo_ATE.dxf'][0]['id'])
+
+    # ---------- 3c. memoria llena: pre-reducción ----------
+    print('3c. Memoria llena: pre-reducción')
+    m('memoria', mb=1)
+    m('anade', ruta=dxf1)
+    e = m.espera()
+    g = e['grupos'][0]
+    comprueba(e['nivel'] > 0 and g['e0'] > 0, f"pre-reducido a {g['e0'] * 100:.0f} cm al no caber en 1 MB (nivel {e['nivel']})")
+    comprueba(g['est']['err'] <= 0.5 + 1e-9 and g['est']['tri'] < g['triOrig'], 'el desvío total sigue dentro del límite pedido')
+    m('quita', id=e['fuentes'][0]['id'])
+    m('memoria', mb=0)
+
     # ---------- 4. archivado ----------
     print('4. Archivado y restauración')
     bib = os.path.join(T, 'biblioteca')
@@ -135,6 +213,63 @@ try:
     x = m('archivoEstado')['trabajo']['resultados'][0]
     comprueba(x['ok'] and open(x['ruta'], 'rb').read() == open(dxf1, 'rb').read(), 'el fichero restaurado es idéntico byte a byte al original')
     comprueba(os.path.exists(dxf1), 'el original sigue en su sitio')
+
+    # ---------- 5. .duf: lectura, capas y copia reducida ----------
+    print('5. .duf y copia reducida')
+    import genera_duf, valida_duf, struct
+    dufp = os.path.join(T, 'LOM_PRUEBA.duf')
+    genera_duf.genera(dufp, n_gal=20, n_cam=8, n_otros=15)
+    valida_duf.valida(dufp)
+    m('anade', ruta=dufp)
+    for _ in range(100):
+        f = m('estado')['fuentes'][0]
+        if f['estado'] == 'eligiendo capas': break
+        time.sleep(0.1)
+    capas = {c['nombre']: c for c in f['capas']}
+    comprueba([c['nombre'] for c in f['capas'] if c['marcada']] == ['SCHEDULER\\TASK SOLIDS'], 'capas: marcada por defecto la de task solids')
+    m('capas', id=f['id'], marcadas=capas['SCHEDULER\\TASK SOLIDS']['guid'] + ',' + capas['SCHEDULER\\TASK POLYGONS']['guid'])
+    e = m.espera()
+    f = e['fuentes'][0]
+    g = [x for x in e['grupos'] if x['fuentes'] == ['LOM_PRUEBA.duf']][0]
+    comprueba(f['estado'] == 'listo' and f['nPiezas'] == 28 and g['duf'], f"leídos {f['nPiezas']} sólidos; salida .duf disponible")
+    comprueba(g['porActividad'] == 28 and g['est']['denso']['sol'] == 8, 'cámaras por el atributo Actividad: 8')
+    r = m('exporta', clave=g['clave'], formatos='json,duf', dir=os.path.join(T, 'sal'))
+    sd = [s for s in r['salidas'] if s['formato'] == 'duf'][0]
+    comprueba(r['ok'] and not sd.get('error'), 'copia .duf escrita: ' + (sd.get('nota') or sd.get('error', '')))
+    d0, r0 = valida_duf.valida(dufp)
+    d1, r1 = valida_duf.valida(sd['ruta'])
+    comprueba(True, 'la copia pasa la comprobación independiente (objetos seguidos, hashes xxHash64, cajas)')
+    cls = lambda rs, c: [r for r in rs if r[1334] == c]
+    comprueba(len(cls(r1, 206)) == 28 and len(cls(r1, 71)) == 8 and len(cls(r1, 767)) == 4 and len(cls(r1, 1500)) == 1, 'se quedan los 28 sólidos, las 8 polilíneas de la capa marcada, las 4 capas y los ajustes')
+    t0 = sum(len(valida_duf.malla(d0, r)[0]) for r in cls(r0, 206)) // 5
+    t1 = sum(len(valida_duf.malla(d1, r)[0]) for r in cls(r1, 206)) // 5
+    comprueba(t1 < 0.8 * t0, f'sólidos reducidos: {t0} → {t1} triángulos')
+    # recuento de entidades de la capa quitada y atributos intactos
+    def cuenta(d, rs, nombre):
+        r = [r for r in cls(rs, 767) if r[1428] == nombre][0]
+        b = d[r[1429]:r[1430]]; k = b.index(b'X_ENTITIES_COUNT') + len('X_ENTITIES_COUNT')
+        return struct.unpack_from('<i', b, k + 1)[0]
+    comprueba(cuenta(d1, r1, 'DISEÑO\\RAMPAS') == 0 and cuenta(d1, r1, 'SCHEDULER\\TASK SOLIDS') == 28, 'X_ENTITIES_COUNT: 0 en la capa quitada y 28 en la de sólidos')
+    at0 = {r[1333]: d0[r[1429]:r[1430]] for r in cls(r0, 206)}
+    comprueba(all(at0[r[1333]] == d1[r[1429]:r[1430]] for r in cls(r1, 206)), 'atributos de los sólidos copiados byte a byte')
+    J, S = lee_json([s for s in r['salidas'] if s['formato'] == 'json'][0]['ruta'])
+    comprueba(len(S) == 28, 'JSON del .duf con sus 28 sólidos')
+    # un .duf que no encaja (hash cambiado) no se copia
+    malo = os.path.join(T, 'MALO.duf')
+    d = bytearray(d0); r = r0[-1]
+    k = d.index(r[(1331, 'raw')], valida_duf.struct.unpack_from('<q', d, len(d) - 92)[0]); d[k] ^= 0xff
+    open(malo, 'wb').write(genera_duf.snappy_framed(bytes(d)))
+    m('anade', ruta=malo)
+    for _ in range(100):
+        f2 = [x for x in m('estado')['fuentes'] if x['nombre'] == 'MALO.duf'][0]
+        if f2['estado'] == 'eligiendo capas': break
+        time.sleep(0.1)
+    m('capas', id=f2['id'], marcadas=[c['guid'] for c in f2['capas'] if c['nombre'] == 'SCHEDULER\\TASK SOLIDS'][0])
+    e = m.espera()
+    gm = [x for x in e['grupos'] if 'MALO.duf' in x['fuentes']][0]
+    r = m('exporta', clave=gm['clave'], formatos='duf', dir=os.path.join(T, 'sal'))
+    errs = [s for s in r['salidas'] if s.get('error')]
+    comprueba(errs and 'no encaja' in errs[0]['error'] and not os.path.exists(os.path.join(T, 'sal', 'MALO_reducido.duf')), 'un .duf que no encaja con el formato no se copia y se explica')
 finally:
     proc.kill()
 

@@ -5,6 +5,7 @@
 
 mod archivo;
 mod duf;
+mod duf_copia;
 mod exporta;
 mod json;
 mod lectores;
@@ -13,6 +14,7 @@ mod nucleo;
 mod plataforma;
 mod servidor;
 mod snappy;
+mod topo;
 
 use motor::{Cfg, Motor};
 use servidor::{Pet, Resp};
@@ -51,6 +53,7 @@ fn mal(e: &str) -> Resp { Resp::json(format!("{{\"ok\":false,\"error\":{}}}", js
 fn estado(a: &App, c: &Cfg) -> String {
     let (ram_total, _) = plataforma::ram();
     let uso = a.m.uso();
+    let nivel = a.m.nivel.load(Ordering::Relaxed);
     let mut fs = Vec::new();
     let mut ocupado = false;
     let mem = {
@@ -72,11 +75,11 @@ fn estado(a: &App, c: &Cfg) -> String {
     for g in a.m.grupos() {
         let (est, _, _) = g.est_json(c);
         let tri_base: u64 = g.piezas.iter().map(|p| p.nf() as u64).sum();
-        gs.push(format!("{{\"clave\":{},\"tipo\":{},\"mina\":{},\"fuentes\":[{}],\"piezas\":{},\"ids\":{},\"triOrig\":{},\"triBase\":{},\"e0\":0,\"corte\":{},\"corteAuto\":{},\"porActividad\":{},\"duf\":false,\"origenDuf\":{},\"salida\":{},\"carpeta\":{},\"rapido\":false,\"sustituidos\":{},\"est\":{est}}}",
+        gs.push(format!("{{\"clave\":{},\"tipo\":{},\"mina\":{},\"fuentes\":[{}],\"piezas\":{},\"ids\":{},\"triOrig\":{},\"triBase\":{},\"e0\":{},\"corte\":{},\"corteAuto\":{},\"porActividad\":{},\"duf\":{},\"salida\":{},\"carpeta\":{},\"rapido\":false,\"sustituidos\":{},\"est\":{est}}}",
             json::s(&g.clave), json::s(&g.tipo), json::s(&g.mina), g.fuentes.iter().map(|x| json::s(x)).collect::<Vec<_>>().join(","), g.piezas.len(), g.ids, g.tri_orig, tri_base,
-            json::n(g.corte(c)), json::n(g.corte_auto), g.por_actividad, g.duf, json::s(&g.salida), json::s(&g.carpeta), g.sustituidos));
+            json::n(g.e0()), json::n(g.corte(c)), json::n(g.corte_auto), g.por_actividad, g.duf, json::s(&g.salida), json::s(&g.carpeta), g.sustituidos));
     }
-    format!("{{\"ocupado\":{ocupado},\"uso\":{uso},\"mem\":{},\"nivel\":0,\"preSol\":0,\"preTopo\":0,\"ramTotal\":{ram_total},\"fuentes\":[{}],\"grupos\":[{}]}}", if mem > 0 { mem } else { ram_total * 2 / 5 }, fs.join(","), gs.join(","))
+    format!("{{\"ocupado\":{ocupado},\"uso\":{uso},\"mem\":{},\"nivel\":{nivel},\"preSol\":{},\"preTopo\":{},\"ramTotal\":{ram_total},\"fuentes\":[{}],\"grupos\":[{}]}}", { let _ = mem; a.m.limite() }, json::n(motor::PRE_SOL[nivel.min(motor::PRE_SOL.len() - 1)]), json::n(motor::PRE_TOPO[nivel.min(motor::PRE_TOPO.len() - 1)]), fs.join(","), gs.join(","))
 }
 
 fn exporta(a: &App, p: &Pet, c: &Cfg) -> Resp {
@@ -97,6 +100,16 @@ fn exporta(a: &App, p: &Pet, c: &Cfg) -> Resp {
         let base = g.salida.strip_suffix(".json").unwrap_or(&g.salida).to_string();
         let mut out = Vec::new();
         for f in p.q.get("formatos").map(|x| x.as_str()).unwrap_or("json").split(',') {
+            if f == "duf" {
+                *gd.formato.lock().unwrap() = "duf".into();
+                for &fid in &g.fuentes_id {
+                    out.push(match copia_duf(a, &g, fid, c, &dir) {
+                        Ok((ruta, bytes, nota)) => { gd.bytes.fetch_add(bytes, Ordering::Relaxed); format!("{{\"formato\":\"duf\",\"ruta\":{},\"bytes\":{bytes},\"nota\":{}}}", json::s(&ruta), json::s(&nota)) }
+                        Err(e) => { plataforma::registro(&format!("copia .duf: {e}")); format!("{{\"formato\":\"duf\",\"ruta\":\"\",\"bytes\":0,\"error\":{}}}", json::s(&e)) }
+                    });
+                }
+                continue;
+            }
             let ruta = exporta::libre(&dir, &format!("{base}.{f}"));
             *gd.formato.lock().unwrap() = f.to_string();
             let antes = gd.bytes.load(Ordering::Relaxed);
@@ -114,6 +127,31 @@ fn exporta(a: &App, p: &Pet, c: &Cfg) -> Resp {
     })();
     gd.activo.store(false, Ordering::SeqCst);
     match r { Ok(s) => Resp::json(format!("{{\"ok\":true,\"salidas\":[{}]}}", s.join(","))), Err(e) => { plataforma::registro(&format!("exporta: {e}")); mal(&e) } }
+}
+
+/// Copia filtrada y reducida del .duf de un fichero del grupo. Devuelve (ruta, bytes, resumen).
+fn copia_duf(a: &App, g: &motor::Grupo, fid: u32, c: &Cfg, dir: &std::path::Path) -> Result<(String, u64, String), String> {
+    let (ab, marcadas, ruta) = a.m.duf_de(fid).ok_or("el fichero ya no está abierto")?;
+    let gf = a.m.grupo_fuente(fid).ok_or("el fichero no tiene sólidos leídos")?;
+    let nombre = ruta.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let modelo = duf_copia::comprueba(&ab).map_err(|e| format!("{nombre}: no se escribe la copia .duf porque el fichero no encaja con el formato esperado ({e}). Pásame el resultado de «Reductor_solidos.exe --info» de este fichero."))?;
+    // mismo límite cámara/galería que el grupo
+    let mut c2 = *c;
+    if c2.corte <= 0.0 { c2.corte = g.corte(c); }
+    let nuevas = exporta::mallas_duf(&gf, &c2, a.m.hilos);
+    let (plano, res) = duf_copia::escribe(&ab, &modelo, &marcadas, &nuevas)?;
+    let mut comp = Vec::with_capacity(plano.len() / 3);
+    snappy::enmarca(&plano, &mut comp);
+    drop(plano);
+    duf_copia::verifica(&ab, &modelo, &comp, &marcadas, &res)?;
+    let base = nombre.rsplit_once('.').map_or(nombre.as_str(), |x| x.0).to_string();
+    let destino = exporta::libre(dir, &format!("{base}_reducido.duf"));
+    std::fs::write(&destino, &comp).map_err(|e| format!("no se pudo escribir {}: {e}", destino.display()))?;
+    let mut nota = format!("comprobado · {} sólidos reducidos ({} → {} tri) · {} entidades de capas no marcadas quitadas", res.solidos_reducidos, res.tri_antes, res.tri_despues, res.entidades_quitadas);
+    if res.solidos_sin_reducir > 0 { nota.push_str(&format!(" · {} sólidos copiados sin reducir (estructura no admitida)", res.solidos_sin_reducir)); }
+    for x in &res.avisos { nota.push_str(&format!(" · aviso: {x}")); }
+    plataforma::registro(&format!("copia .duf {}: {nota}; parches: {}", destino.display(), res.parches.join("; ")));
+    Ok((destino.to_string_lossy().into_owned(), comp.len() as u64, nota))
 }
 
 fn atiende(a: &App, p: &Pet) -> Resp {
@@ -146,7 +184,7 @@ fn atiende(a: &App, p: &Pet) -> Resp {
         "cancela" => { a.m.cancela(id()); ok() }
         "cambia" => { a.m.cambia(id(), p.q.get("tipo").map(|x| x.as_str()), p.q.get("mina").map(|x| x.as_str()), p.q.get("modo").map(|x| x.as_str())); ok() }
         "soldado" => { a.m.soldado(p.q.get("cm").and_then(|x| x.parse().ok()).unwrap_or(1.0)); ok() }
-        "memoria" => { a.m.st.lock().unwrap().mem_mb = p.q.get("mb").and_then(|x| x.parse().ok()).unwrap_or(0); ok() }
+        "memoria" => { a.m.st.lock().unwrap().mem_mb = p.q.get("mb").and_then(|x| x.parse().ok()).unwrap_or(0); a.m.nivel.store(0, Ordering::Relaxed); ok() }
         "malla" => {
             let clave = p.q.get("clave").cloned().unwrap_or_default();
             match a.m.grupos().into_iter().find(|g| g.clave == clave) { Some(g) => Resp::bin(g.malla_bin(&c, p.q.get("cual").map(|x| x.as_str()) == Some("despues"), a.m.hilos)), None => Resp::error(404, "sin grupo") }
@@ -170,9 +208,8 @@ fn atiende(a: &App, p: &Pet) -> Resp {
                 format!("{{\"nombre\":{},\"estado\":{},\"leido\":{},\"tam\":{},\"tri\":{},\"hechas\":{},\"pendientes\":{},\"tramos\":[]}}", json::s(&f.nombre), json::s(&f.prog.estado()), (pr * f.tam as f64) as u64, f.tam, f.prog.tri.load(Ordering::Relaxed), f.prog.hechas.load(Ordering::Relaxed), f.prog.pendientes.load(Ordering::Relaxed))
             }).collect();
             let pend: u64 = st.fuentes.iter().map(|f| f.prog.pendientes.load(Ordering::Relaxed)).sum();
-            let mem = st.mem_mb * 1048576;
             drop(st);
-            Resp::json(format!("{{\"fuentes\":[{}],\"cola\":{{\"tareas\":{pend},\"caras\":0,\"max\":0}},\"obreros\":[],\"uso\":{},\"lim\":{mem},\"nivel\":0,\"ajustando\":false}}", fs.join(","), a.m.uso()))
+            Resp::json(format!("{{\"fuentes\":[{}],\"cola\":{{\"tareas\":{pend},\"caras\":0,\"max\":0}},\"obreros\":[],\"uso\":{},\"lim\":{},\"nivel\":{},\"ajustando\":{}}}", fs.join(","), a.m.uso(), a.m.limite(), a.m.nivel.load(Ordering::Relaxed), a.m.ajustando.load(Ordering::Relaxed)))
         }
         "recursos" => {
             let desde = p.q.get("desde").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
@@ -191,21 +228,47 @@ fn atiende(a: &App, p: &Pet) -> Resp {
 fn vigila_recursos(a: Arc<App>) {
     let mut mon = plataforma::Monitor::nuevo();
     let (total, _) = plataforma::ram();
-    let hilos = a.m.hilos;
-    *a.info_rec.lock().unwrap() = format!("{{\"hibrido\":false,\"p\":[{}],\"ramTotal\":{total},\"nvml\":{},\"gpu\":{},\"gpuMemTotal\":{}}}", vec!["true"; hilos].join(","), mon.hay_nvml(), json::s(&mon.gpu), mon.gpu_mem_total);
+    *a.info_rec.lock().unwrap() = format!("{{\"hibrido\":{},\"p\":[{}],\"ramTotal\":{total},\"nvml\":{},\"gpu\":{},\"gpuMemTotal\":{}}}", mon.hibrido, mon.p.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","), mon.hay_nvml(), json::s(&mon.gpu), mon.gpu_mem_total);
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let s = mon.muestra();
-        let lim = { let st = a.m.st.lock().unwrap(); st.mem_mb * 1048576 };
+        let lim = a.m.limite();
         let t = a.m.inicio.elapsed().as_secs_f64();
-        let fila = format!("[{},{},{},null,null,null,{},{},{},{},null,{},{},{},null,[{}]]", json::n((t * 10.0).round() / 10.0), json::opt(s.cpu.map(f64::round)), json::opt(s.cpu_proc.map(f64::round)), json::opt(s.mem_proc), json::opt(s.ram_libre), a.m.uso(), lim, json::opt(s.gpu), json::opt(s.gpu_mem), json::opt(s.gpu_temp), s.nucleos.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+        let r = |x: Option<f64>| json::opt(x.map(f64::round));
+        let fila = format!("[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},[{}]]", json::n((t * 10.0).round() / 10.0), r(s.cpu), r(s.cpu_proc), r(s.cpu_p), r(s.cpu_e), r(s.frec), json::opt(s.mem_proc), json::opt(s.ram_libre), a.m.uso(), lim, r(s.disco), json::opt(s.gpu), json::opt(s.gpu_mem), json::opt(s.gpu_temp), r(s.zona), s.nucleos.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
         a.muestras.lock().unwrap().push(fila);
     }
 }
 
+/// Pide algo a un Reductor que ya esté abierto. Devuelve el cuerpo de la respuesta si contesta.
+fn pide(puerto: u16, ruta: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], puerto)), Duration::from_millis(500)).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(c, "GET {ruta} HTTP/1.1\r\nHost: 127.0.0.1:{puerto}\r\nConnection: close\r\n\r\n").ok()?;
+    let mut r = String::new();
+    c.read_to_string(&mut r).ok()?;
+    if !r.starts_with("HTTP/1.1 200") { return None; }
+    r.split_once("\r\n\r\n").map(|x| x.1.to_string())
+}
+
+/// Si ya hay un Reductor abierto, le pasa los ficheros y devuelve la dirección de su página.
+fn otra_instancia(ficheros: &[String]) -> Option<String> {
+    let t = std::fs::read_to_string(plataforma::carpeta_datos().join("instancia.txt")).ok()?;
+    let (p, ficha) = t.trim().split_once(' ')?;
+    let puerto: u16 = p.parse().ok()?;
+    pide(puerto, &format!("/api/latido?t={ficha}"))?;
+    let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    for f in ficheros {
+        let ruta = std::fs::canonicalize(f).map(|x| x.to_string_lossy().trim_start_matches("\\\\?\\").to_string()).unwrap_or_else(|_| f.clone());
+        let _ = pide(puerto, &format!("/api/anade?t={ficha}&ruta={}", enc(&ruta)));
+    }
+    Some(format!("http://127.0.0.1:{puerto}/?t={ficha}"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 { plataforma::consola(); }
+    if args.iter().skip(1).any(|x| x.starts_with("--")) { plataforma::consola(); }
     if args.len() >= 3 && args[1] == "--info" {
         let txt = match std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|raw| archivo::informe(&args[2], &raw)) { Ok(t) => t, Err(e) => format!("error: {e}\n") };
         let salida = format!("{}.info.txt", args[2]);
@@ -214,12 +277,23 @@ fn main() {
         return;
     }
     let servidor_solo = args.iter().any(|x| x == "--servidor");
+    // ficheros arrastrados sobre el .exe o abiertos con «Abrir con»
+    let ficheros: Vec<String> = args.iter().skip(1).filter(|x| !x.starts_with("--")).cloned().collect();
+    // si ya hay un Reductor abierto, se le pasan los ficheros y no se abre otro
+    if !servidor_solo {
+        if let Some(url) = otra_instancia(&ficheros) {
+            if ficheros.is_empty() { plataforma::abre_ventana(&url); }
+            return;
+        }
+    }
     let (l, puerto) = match servidor::abre() { Ok(x) => x, Err(e) => { plataforma::registro(&format!("no se pudo abrir el puerto: {e}")); return; } };
     let ficha = ficha_nueva();
     let url = format!("http://127.0.0.1:{puerto}/?t={ficha}");
     let a = Arc::new(App { m: Motor::nuevo(), ficha, ultima: Mutex::new(Instant::now()), adios: Mutex::new(None), muestras: Mutex::new(Vec::new()), info_rec: Mutex::new("{}".into()), arch: archivo::Estado::default(), dialogo: AtomicBool::new(false) });
     plataforma::registro(&format!("arranca v{VERSION} en el puerto {puerto}"));
     println!("{url}");
+    if !servidor_solo { let _ = std::fs::write(plataforma::carpeta_datos().join("instancia.txt"), format!("{puerto} {}", a.ficha)); }
+    for f in &ficheros { if let Err(e) = a.m.anade(f) { plataforma::registro(&e); } }
     { let a2 = a.clone(); std::thread::spawn(move || vigila_recursos(a2)); }
     if !servidor_solo {
         plataforma::abre_ventana(&url);

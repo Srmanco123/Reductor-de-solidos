@@ -542,7 +542,17 @@ pub fn informe(nombre: &str, raw: &[u8]) -> Res<String> {
     let mut s = format!("{nombre}\ntamaño: {} bytes\nprimeros bytes: {}\n", raw.len(), hex(&raw[..raw.len().min(32)]));
     if duf::es_duf(raw) {
         s.push_str("contenedor: Snappy framed\n");
-        match duf::abrir(raw) { Ok(a) => s.push_str(&a.informe()), Err(e) => s.push_str(&format!("no se pudo leer como .duf: {e}\n")) }
+        match duf::abrir(raw) {
+            Ok(a) => {
+                s.push_str(&a.informe());
+                match crate::duf_copia::comprueba(&a) {
+                    Ok(m) => { s.push_str("comprobación para la copia reducida: correcta\n"); for x in &m.avisos { s.push_str(&format!("  aviso: {x}\n")); } }
+                    Err(e) => s.push_str(&format!("comprobación para la copia reducida: NO encaja ({e})\n")),
+                }
+                s.push_str(&a.trailer_txt());
+            }
+            Err(e) => s.push_str(&format!("no se pudo leer como .duf: {e}\n")),
+        }
     } else {
         s.push_str("contenedor: no es Snappy framed (formato no reconocido por el lector de .duf)\n");
         let txt: String = raw[..raw.len().min(256)].iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();

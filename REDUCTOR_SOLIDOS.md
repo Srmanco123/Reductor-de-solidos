@@ -281,3 +281,27 @@ x86_64-w64-mingw32-g++-posix -O3 -march=x86-64-v2 -std=c++17 -static -s -o Reduc
 - .duf con Brotli: sin muestra.
 - El modo navegador no lee .duf ni exporta otros formatos.
 - Posible integración con **MinePlanner** (programa de Manuel que lee .dsf y .duf). Ya existe un motor Rust para los task solids: fase 147 del proyecto.
+
+---
+
+## 10. Versión 2.0 (29 nov 2026): reconstruida en Rust
+
+El código C++ de la 1.5 se perdió. La 2.0 está en este repositorio: `motor/` (Rust, sin consola, se compila con
+MinGW), `red/` (la página, recuperada del `.exe` de la 1.5) y `pruebas/`. Ver `README.md`.
+
+| Fichero (`motor/src/`) | Contenido |
+|---|---|
+| `nucleo.rs` | Soldado, QEM con registro, `pasos`, `reconstruir`, anchura (PCA), Otsu. Abanicos de más de 160 caras sin control de distancia |
+| `lectores.rs` | DXF en paralelo (bloques de 32 MB cortados en el inicio de una entidad; sucesos aplicados en orden) y .tridb |
+| `duf.rs` | Lector .duf (del motor de MinePlanner) con la posición de cada campo del índice |
+| `duf_copia.rs` | xxHash64, comprobación del formato del original, copia filtrada y reducida, verificación de la copia |
+| `topo.rs` | Zonas de topografía: BVH, rayos (cono de 5 a ±23°, paridad), BFS + mediana, Otsu, islas, partes |
+| `motor.rs` | Fuentes, lectura, pre-reducción por memoria (`rebase`, `prerreduce`), grupos, estimación, mallas del visor |
+| `exporta.rs` | JSON, DXF, OBJ, STL, GLB y mallas para la copia .duf |
+| `archivo.rs` | Biblioteca de archivado (CDC + SHA-256 + Zstandard 19 en paralelo) |
+| `plataforma.rs` | Windows: diálogos (IFileOpenDialog), Edge, monitor (NtQuerySystemInformation, PDH, NVML, P/E) |
+| `main.rs` | API, vigilante de cierre, instancia única (`%LOCALAPPDATA%\Reductor_solidos\instancia.txt`), `--servidor`, `--info` |
+
+Diferencias de comportamiento: JSON con paso 1 mm; un ID repetido en dos ficheros sale solo del más reciente;
+`.dcf` leído como .duf si tiene su formato. Pendiente: abrir en Deswik una copia .duf hecha con un fichero real;
+lector .dcf propio si su formato es otro (hace falta una muestra).

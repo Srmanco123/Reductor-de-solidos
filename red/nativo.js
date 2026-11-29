@@ -265,7 +265,8 @@ const Nat = (() => {
     <button data-t="${F.uid}" data-v="sol" class="${F.tipo === 'sol' ? 'on' : ''}" ${dis}>Sólidos</button><button data-t="${F.uid}" data-v="topo" class="${F.tipo === 'topo' ? 'on' : ''}" ${dis}>Topografía</button></div>
     <label class="f-mina">Mina <input data-m="${F.uid}" value="${esc(F.mina)}" maxlength="10" spellcheck="false" ${dis}></label></div>
     ${F.capas && !proc ? capasHTML(F) : ''}
-` : ''}`;
+    ${F.tipo === 'topo' ? `<div class="f-op"><div class="seg sm" role="group" aria-label="Modo" title="Rápido: sin medir la distancia real (en terrenos el desvío suele quedar muy por debajo del límite). Máxima calidad: mide la distancia real y garantiza el límite.">
+      <button data-mo="${F.uid}" data-v="rapido" class="${F.modo === 'rapido' ? 'on' : ''}" ${dis}>Rápido</button><button data-mo="${F.uid}" data-v="calidad" class="${F.modo === 'calidad' ? 'on' : ''}" ${dis}>Máxima calidad</button></div></div>` : ''}` : ''}`;
   }
   function pintaFicherosN() {
     const L = $('#ficheros');
@@ -333,7 +334,7 @@ const Nat = (() => {
   }
   const FMT_AYUDA = {
     json: 'El que carga el dashboard (LOM_SOLIDOS / LOM_TOPO)',
-    duf: 'Copia del .duf original con solo las capas marcadas y los sólidos reducidos; conserva atributos y polilíneas. Ábrelo en Deswik antes de borrar el original.',
+    duf: 'Copia del .duf original con solo las capas marcadas y los sólidos reducidos; conserva capas, bloques, ajustes, atributos y polilíneas. Se comprueba al guardar, pero ábrelo en Deswik antes de borrar el original.',
     dxf: 'Mallas POLYFACE con su capa y todos los atributos (XDATA), coordenadas reales',
     obj: 'Un objeto por sólido, coordenadas reales',
     glb: 'glTF binario: un nodo por sólido con sus atributos; para visores web, PowerPoint o el Visor 3D de Windows',
@@ -373,9 +374,9 @@ const Nat = (() => {
     const x = guardados[g.clave];
     if (!x) return '';
     const igual = x.cfg === cfgFirma() && x.firma === g.firma;
-    const carpeta = x.salidas.length ? x.salidas[0].ruta.replace(/[\\/][^\\/]*$/, '') : '';
+    const s0 = x.salidas.find(s => s.ruta), carpeta = s0 ? s0.ruta.replace(/[\\/][^\\/]*$/, '') : '';
     return `<div class="s-pre s-ok">${igual ? '✓ Guardado' : 'Último guardado (con otros ajustes)'} a las <b>${hora(x.hora)}</b>
-      ${x.salidas.map(s => `<br><b>${esc(nombreDe(s.ruta))}</b> · ${fmtMB(s.bytes)}`).join('')}
+      ${x.salidas.map(s => s.error ? `<br><span class="err">✗ .duf: ${esc(s.error)}</span>` : `<br><b>${esc(nombreDe(s.ruta))}</b> · ${fmtMB(s.bytes)}${s.nota ? `<br><small>${esc(s.nota)}</small>` : ''}`).join('')}
       <br><span class="s-dir">${esc(carpeta)}</span> · <a href="#" data-ver="${i}">Mostrar en la carpeta</a></div>`;
   }
   let tGuard = 0;
@@ -398,10 +399,10 @@ const Nat = (() => {
     catch (er) { r = { ok: false, error: er.message }; }
     clearTimeout(tGuard);
     guardando = null;
-    if (r.ok && r.salidas && r.salidas.length) {
+    if (r.ok && r.salidas && r.salidas.some(s => !s.error)) {
       guardados[clave] = { salidas: r.salidas, hora: new Date(), cfg, firma };
       aviso(r.salidas.length === 1 ? `Guardado: ${r.salidas[0].ruta} · ${fmtMB(r.salidas[0].bytes)}` : `Guardados ${r.salidas.length} ficheros`);
-      api('carpeta', { ruta: r.salidas[0].ruta }).catch(() => {});   // abre el Explorador con el primer fichero marcado
+      api('carpeta', { ruta: r.salidas.find(s => !s.error).ruta }).catch(() => {});   // abre el Explorador con el primer fichero marcado
     } else aviso('No se pudo guardar: ' + (r.error || 'sin ficheros'));
     pintaSalidas();
   }
@@ -416,7 +417,7 @@ const Nat = (() => {
     const gpus = (info.gpus || []).map(x => x.nombre);
     const hayDiscreta = gpus.some(x => /nvidia|geforce|rtx|radeon/i.test(x));
     const usaIntegrada = /intel|uhd|iris/i.test(gpuNav) && hayDiscreta;
-    $('header p').innerHTML = `Motor nativo v${esc(info.version || '')} · ${info.hilos} núcleos · ${fmtMB(info.ramTotal)} de RAM · .dxf, .tridb y .duf`;
+    $('header p').innerHTML = `Motor nativo v${esc(info.version || '')} · ${info.hilos} núcleos · ${fmtMB(info.ramTotal)} de RAM · .dxf, .tridb, .duf y .dcf`;
     if (usaIntegrada) {
       const d = document.createElement('div');
       d.className = 'gpu-aviso';
@@ -428,7 +429,6 @@ const Nat = (() => {
     const mem = clona('#mem');
     mem.max = Math.round(info.ramTotal / 1048576); mem.min = 512; mem.step = 512; mem.value = S.cfg.memMB;
     mem.previousElementSibling && (mem.previousElementSibling.querySelector('small').textContent = `MB · por defecto el 40 % de la RAM libre (${fmtN(Math.round(info.memDef / 1048576))} MB)`);
-    mem.hidden = true; if (mem.previousElementSibling) mem.previousElementSibling.hidden = true;   // el motor no limita la memoria en esta versión
     mem.addEventListener('change', async () => {
       S.cfg.memMB = Math.max(512, Math.round(+mem.value || info.memDef / 1048576)); mem.value = S.cfg.memMB;
       await api('memoria', { mb: S.cfg.memMB }); refresca();
@@ -440,7 +440,7 @@ const Nat = (() => {
     });
     // «Elegir…» de Windows en vez de soltar ficheros
     const drop = clona('#drop');
-    drop.innerHTML = '<b>Elegir ficheros…</b><span>.dxf, .tridb o .duf, varios a la vez · se leen directamente del disco</span>';
+    drop.innerHTML = '<b>Elegir ficheros…</b><span>.dxf, .tridb, .duf o .dcf, varios a la vez · o arrástralos sobre Reductor_solidos.exe</span>';
     const elegir = async () => {
       if (drop.classList.contains('ocupado')) return;
       drop.classList.add('ocupado');
@@ -523,7 +523,7 @@ const Nat = (() => {
     const sal = clona('#salidas');
     sal.addEventListener('click', async e => {
       const d = e.target.closest('[data-d]'), ver = e.target.closest('[data-ver]');
-      if (ver) { e.preventDefault(); const g = S.grupos[+ver.dataset.ver], x = g && guardados[g.clave]; if (x && x.salidas.length) api('carpeta', { ruta: x.salidas[0].ruta }); return; }
+      if (ver) { e.preventDefault(); const g = S.grupos[+ver.dataset.ver], x = g && guardados[g.clave]; const s0 = x && x.salidas.find(s => s.ruta); if (s0) api('carpeta', { ruta: s0.ruta }); return; }
       const dc = e.target.closest('[data-dir]'), d0 = e.target.closest('[data-dir0]');
       if (dc) {
         e.preventDefault();
@@ -580,7 +580,8 @@ const Nat = (() => {
       try { await navigator.clipboard.writeText(t); aviso('Diagnóstico copiado'); } catch (er) { prompt('Copia el diagnóstico:', t); }
     });
     // topografía en el motor nativo: galerías (estrecho) y cámaras (ancho) por separado
-    S.cfg.errTopo = 0.20;
+    S.cfg.errTopo = 0.20; S.cfg.errTopoCam = 2.0;
+    $('#lTopo').textContent = 'Galerías · estrechas';
     pintaAjustes();
     $('#mem').value = S.cfg.memMB;
     refresca();

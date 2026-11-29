@@ -77,7 +77,6 @@ section h2{font-size:11.5px;text-transform:uppercase;letter-spacing:.07em;color:
 .sub{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink3);margin:16px 0 8px;font-weight:650}
 .sub:first-of-type{margin-top:4px}
 html:not(.nativo) .solo-nat{display:none}
-.solo-zonas{display:none!important}
 .tabs{gap:2px;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:3px;margin-left:10px}
 html.nativo .tabs{display:flex}
 .tabs button{border:0;background:none;border-radius:7px;padding:6px 16px;font-weight:600;color:var(--ink2);cursor:pointer}
@@ -256,11 +255,11 @@ summary{cursor:pointer;color:var(--ink2);font-size:13px}
       <input type="range" id="rCorte" min="0" max="100" step="1">
       <p id="pCorte">Más ancho que esto, el sólido cuenta como cámara. <button class="lnk" id="corteAuto">Volver al automático</button></p></div>
     <h3 class="sub">Topografía</h3>
-    <div class="aj solo-zonas"><div class="l"><b><i class="pt d"></i>Cámaras · anchas</b><span class="v" id="vTCam"></span></div>
+    <div class="aj solo-nat"><div class="l"><b><i class="pt d"></i>Cámaras · anchas</b><span class="v" id="vTCam"></span></div>
       <input type="range" id="rTCam" min="0" step="1"><p class="cl" id="cTCam"></p></div>
-    <div class="aj"><div class="l"><b><i class="pt p solo-zonas"></i><span id="lTopo">Desvío máximo</span></b><span class="v" id="vTopo"></span></div>
-      <input type="range" id="rTopo" min="0" step="1"><p class="cl solo-zonas" id="cTGal"></p></div>
-    <div class="aj solo-zonas"><div class="l"><b>Límite de grosor</b><span class="v" id="vGros"></span></div>
+    <div class="aj"><div class="l"><b><i class="pt p solo-nat"></i><span id="lTopo">Desvío máximo</span></b><span class="v" id="vTopo"></span></div>
+      <input type="range" id="rTopo" min="0" step="1"><p class="cl solo-nat" id="cTGal"></p></div>
+    <div class="aj solo-nat"><div class="l"><b>Límite de grosor</b><span class="v" id="vGros"></span></div>
       <input type="range" id="rGros" min="0" max="100" step="1">
       <p>Más fino que esto, es galería. Se mide el ancho de cada hueco al leer. <button class="lnk" id="grosAuto">Volver al automático</button></p></div>
     <details><summary>Ajustes avanzados</summary>

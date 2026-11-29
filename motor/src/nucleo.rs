@@ -136,7 +136,7 @@ impl Monticulo {
 }
 
 /// Registro de colapsos: con él se reconstruye la malla para cualquier error sin volver a decimar
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Reg {
     pub u: Vec<i32>,
     pub v: Vec<i32>,
@@ -215,7 +215,8 @@ fn dist2(px: f64, py: f64, pz: f64, t: &[f64], o: usize) -> f64 {
 fn has3(f: &[i32], t: usize, x: i32) -> bool { f[3 * t] == x || f[3 * t + 1] == x || f[3 * t + 2] == x }
 
 /// `fijar`: los vértices de borde no se tocan (zonas de topografía que luego se cosen entre sí)
-pub fn decimar(p0: &[f64], f0: &[i32], max_err: f64, min_tri: usize, fijar: bool) -> Reg {
+/// `controla`: comprobar la distancia real a los vértices originales (si no, solo el error cuadrático: modo rápido)
+pub fn decimar(p0: &[f64], f0: &[i32], max_err: f64, min_tri: usize, fijar: bool, controla: bool) -> Reg {
     let (nv, nf) = (p0.len() / 3, f0.len() / 3);
     let mut p = p0.to_vec();
     let mut f = f0.to_vec();
@@ -342,7 +343,7 @@ pub fn decimar(p0: &[f64], f0: &[i32], max_err: f64, min_tri: usize, fijar: bool
     let mut fp: Vec<Option<Vec<i32>>> = vec![None; nf];
     let mut fd: Vec<Option<Vec<f64>>> = vec![None; nf];
     const MAXP: usize = 24;
-    for i in 0..nv {
+    for i in 0..if controla { nv } else { 0 } {
         if let Some(&t) = vf[i].first() {
             fp[t as usize].get_or_insert_with(Vec::new).push(i as i32);
             fd[t as usize].get_or_insert_with(Vec::new).push(0.0);
@@ -407,7 +408,9 @@ pub fn decimar(p0: &[f64], f0: &[i32], max_err: f64, min_tri: usize, fijar: bool
         let mut real = 0.0f64;
         let mut malo = false;
         asig.clear();
-        'z: for &t in &zona {
+        // en abanicos de más de 160 caras se omite el control de distancia (como la 1.5): si no, en caras planas
+        // muy grandes cada colapso costaría millones de operaciones
+        'z: for &t in zona.iter().filter(|_| fan_t.len() <= 160) {
             let l = match &fp[t as usize] { Some(l) => l, None => continue };
             for &pi in l {
                 let pu = pi as usize;
@@ -542,6 +545,7 @@ pub fn volumen(p: &[f64], f: &[i32]) -> f64 {
 
 /// Pieza preparada (RED.prepara con e0 = 0): coordenadas relativas a `o`
 #[allow(dead_code)]
+#[derive(Clone)]
 pub struct Pieza {
     pub o: [f64; 3],
     pub p: Vec<f64>,
@@ -557,7 +561,12 @@ pub struct Pieza {
 }
 
 /// soldar + centrar en la media + volumen/área/momentos + decimar hasta max_err
+#[allow(dead_code)]
 pub fn prepara(p0: &[f64], f0: &[i32], tol: f64, max_err: f64, decimar_si: bool, fijar: bool) -> Option<Pieza> {
+    prepara_con(p0, f0, tol, max_err, decimar_si, fijar, true)
+}
+
+pub fn prepara_con(p0: &[f64], f0: &[i32], tol: f64, max_err: f64, decimar_si: bool, fijar: bool, controla: bool) -> Option<Pieza> {
     let w = soldar(p0, f0, tol);
     let (nv, nf) = (w.p.len() / 3, w.f.len() / 3);
     if nf == 0 { return None; }
@@ -581,7 +590,7 @@ pub fn prepara(p0: &[f64], f0: &[i32], tol: f64, max_err: f64, decimar_si: bool,
         mom[0] += ar; mom[1] += ar * cx; mom[2] += ar * cy; mom[3] += ar * cz;
         mom[4] += ar * cx * cx; mom[5] += ar * cy * cy; mom[6] += ar * cz * cz; mom[7] += ar * cx * cy; mom[8] += ar * cx * cz; mom[9] += ar * cy * cz;
     }
-    let r = if decimar_si && nf >= 4 { Some(decimar(&p, &w.f, max_err, 4, fijar)) } else { None };
+    let r = if decimar_si && nf >= 4 { Some(decimar(&p, &w.f, max_err, 4, fijar, controla)) } else { None };
     // las coordenadas se guardan exactas (no en float32): dos piezas vecinas comparten sus vértices de borde sin diferencias
     Some(Pieza { o, p, f: w.f, r, nf0: nf, v0, area0, lo, hi, mom })
 }

@@ -57,6 +57,38 @@ pub fn solidos<'a>(g: &'a Grupo, c: &Cfg, hilos: usize) -> Vec<Solido<'a>> {
     out
 }
 
+/// Mallas reducidas de cada sólido (por GUID) en coordenadas reales, para la copia .duf. Los sólidos
+/// partidos en teselas se vuelven a unir (los vértices del corte, que no se mueven, se cosen).
+pub fn mallas_duf(g: &Grupo, c: &Cfg, hilos: usize) -> std::collections::HashMap<[u8; 16], crate::duf_copia::Nueva> {
+    use std::collections::HashMap;
+    let mut por: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
+    for (i, p) in g.piezas.iter().enumerate() { if let Some(gu) = p.guid { por.entry(gu).or_default().push(i); } }
+    // solo los que se reducen de verdad
+    let lista: Vec<([u8; 16], Vec<usize>)> = por.into_iter().filter(|(_, v)| v.iter().any(|&i| g.k_de(i, c, None) > 0 || g.piezas[i].e0 > 0.0)).collect();
+    let mallas = par_map(&lista, hilos, |(_, v)| {
+        let mut p: Vec<f64> = Vec::new();
+        let mut f: Vec<i32> = Vec::new();
+        let mut cose: HashMap<[i64; 3], i32> = HashMap::new();
+        for &i in v {
+            let m = g.malla(i, c, None);
+            let o = g.piezas[i].g.o;
+            let mut re = Vec::with_capacity(m.p.len() / 3);
+            for q in m.p.chunks_exact(3) {
+                let x = [q[0] + o[0], q[1] + o[1], q[2] + o[2]];
+                let k = if v.len() > 1 { [(x[0] * 1e6).round() as i64, (x[1] * 1e6).round() as i64, (x[2] * 1e6).round() as i64] } else { [p.len() as i64, 0, 0] };
+                let j = *cose.entry(k).or_insert_with(|| { p.extend_from_slice(&x); (p.len() / 3 - 1) as i32 });
+                re.push(j);
+            }
+            for t in m.f.chunks_exact(3) {
+                let (a, b, cc) = (re[t[0] as usize], re[t[1] as usize], re[t[2] as usize]);
+                if a != b && b != cc && a != cc { f.extend_from_slice(&[a, b, cc]); }
+            }
+        }
+        crate::duf_copia::Nueva { p, f }
+    });
+    lista.into_iter().map(|x| x.0).zip(mallas).collect()
+}
+
 fn ahora() -> String {
     // hora local no disponible sin dependencias: se escribe en UTC con formato ISO
     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;

@@ -48,178 +48,250 @@ impl Teselas {
     }
 }
 
-#[derive(Default)]
-struct Ent {
-    t: u8, // 1 POLYLINE, 2 VERTEX, 3 SEQEND, 4 3DFACE
-    capa: String,
-    f70: i64,
-    i: [i64; 4],
-    x: f64,
-    y: f64,
-    z: f64,
-    q: [f64; 12],
-    q9: bool,
-    a: Vec<(String, String)>,
-}
-
-struct Poly { meta: Cruda, v: Vec<f64>, f: Vec<i32> }
-
 fn attr<'a>(a: &'a [(String, String)], k: &str) -> &'a str {
     a.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or("")
 }
 
-fn meta_de(e: &mut Ent) -> Cruda {
-    let a = std::mem::take(&mut e.a);
-    Cruda { id: attr(&a, "ID").trim().to_string(), mina: attr(&a, "MINA").trim().to_string(), cutoff: attr(&a, "CUTOFF").trim().to_string(), capa: std::mem::take(&mut e.capa), attrs: a, ..Default::default() }
+fn num(v: &[u8]) -> f64 {
+    let v = v.trim_ascii();
+    std::str::from_utf8(v).ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
 }
-
-fn num(v: &[u8]) -> f64 { std::str::from_utf8(v).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0) }
-fn ent(v: &[u8]) -> i64 { std::str::from_utf8(v).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0) }
+fn ent(v: &[u8]) -> i64 {
+    let v = v.trim_ascii();
+    // camino rápido para enteros cortos (códigos y flags)
+    if !v.is_empty() && v.len() <= 9 && v.iter().all(|c| c.is_ascii_digit()) { return v.iter().fold(0i64, |a, &c| a * 10 + (c - b'0') as i64); }
+    std::str::from_utf8(v).ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
 fn txt(v: &[u8]) -> String { v.iter().map(|&b| b as char).collect::<String>().trim().to_string() } // latin1
 
-/// Lee un DXF. `prog(fracción)` se llama de vez en cuando. Devuelve el nº de caras leídas.
-#[allow(unused_assignments)] // la última expansión de `cierra!` deja valores que ya no se leen
-pub fn leer_dxf(ruta: &std::path::Path, prog: &dyn Fn(f64), emite: &mut dyn FnMut(Cruda) -> bool) -> Res<u64> {
-    let mut fich = File::open(ruta).map_err(|e| format!("no se puede abrir: {e}"))?;
-    let largo = fich.metadata().map(|m| m.len()).unwrap_or(0).max(1);
-    let mut buf = vec![0u8; 8 << 20];
-    let mut resto: Vec<u8> = Vec::new();
-    let mut leido = 0u64;
-    let mut codigo: Option<i64> = None;
-    let (mut sec, mut espera_nombre) = (String::new(), false);
-    let mut e: Option<Ent> = None;
-    let mut poly: Option<Poly> = None;
-    let mut app = String::new();
-    let mut caras = 0u64;
-    let mut t3 = Teselas { c: HashMap::new(), total: 0 };
-    let mut ult_clave: Option<String> = None;
-    let mut sigue = true;
+/* ------------------------------- DXF: análisis en paralelo -------------------------------
+   El fichero se lee en bloques de 32 MB cortados justo antes de una entidad («0» y luego un nombre). Cada bloque
+   se analiza en un hilo y da una lista de sucesos (cabecera de POLYLINE, vértice, cara, fin, 3DFACE, sección);
+   el hilo principal los aplica en orden, así que el resultado es el mismo que leyendo de corrido. */
 
-    // cierra la entidad abierta
-    macro_rules! cierra {
-        () => {
-            if let Some(mut x) = e.take() {
-                match x.t {
-                    1 => {
-                        poly = if (x.f70 & 64) != 0 && sec == "ENTITIES" { Some(Poly { meta: meta_de(&mut x), v: Vec::new(), f: Vec::new() }) } else { None };
-                    }
-                    2 => {
-                        if let Some(p) = poly.as_mut() {
-                            if x.f70 & 64 != 0 { p.v.extend_from_slice(&[x.x, x.y, x.z]); }
-                            else if x.f70 & 128 != 0 {
-                                let (a, b, c, d) = (x.i[0].abs(), x.i[1].abs(), x.i[2].abs(), x.i[3].abs());
-                                if a != 0 && b != 0 && c != 0 { p.f.extend_from_slice(&[a as i32 - 1, b as i32 - 1, c as i32 - 1]); caras += 1; }
-                                if a != 0 && c != 0 && d != 0 && d != c { p.f.extend_from_slice(&[a as i32 - 1, c as i32 - 1, d as i32 - 1]); caras += 1; }
-                            }
-                        }
-                    }
-                    3 => {
-                        if let Some(p) = poly.take() {
-                            let nv = (p.v.len() / 3) as i32;
-                            if !p.f.is_empty() && p.f.iter().all(|&i| i >= 0 && i < nv) {
-                                let mut m = p.meta;
-                                m.p = p.v;
-                                m.f = p.f;
-                                if !emite(m) { sigue = false; }
-                            }
-                        }
-                    }
-                    4 if sec == "ENTITIES" => {
-                        let q = x.q;
-                        let m = meta_de(&mut x);
-                        let clave = if !m.id.is_empty() { format!("i:{}", m.id) } else {
-                            let (cx, cy) = ((q[0] + q[3] + q[6]) / 3.0, (q[1] + q[4] + q[7]) / 3.0);
-                            format!("c:{}|{},{}", m.capa, (cx / TESELA_3DF).floor(), (cy / TESELA_3DF).floor())
-                        };
-                        if let Some(u) = &ult_clave {
-                            if *u != clave && u.starts_with("i:") && t3.c.get(u).map_or(false, |b| b.v.len() / 9 >= 5000) {
-                                let u = u.clone();
-                                if !t3.vacia(&u, emite) { sigue = false; }
-                            }
-                        }
-                        let b = t3.c.entry(clave.clone()).or_insert_with(|| Cubo { meta: m, v: Vec::new() });
-                        b.v.extend_from_slice(&q[..9]);
-                        let mut n = 1;
-                        if x.q9 && (q[9] != q[6] || q[10] != q[7] || q[11] != q[8]) {
-                            b.v.extend_from_slice(&[q[0], q[1], q[2], q[6], q[7], q[8], q[9], q[10], q[11]]);
-                            n = 2;
-                        }
-                        let lleno = b.v.len() / 9 >= LIM;
-                        t3.total += n;
-                        caras += n as u64;
-                        if lleno && !t3.vacia(&clave, emite) { sigue = false; }
-                        if t3.total > TOPE_BUFFER && !t3.vacia_todo(emite) { sigue = false; }
-                        ult_clave = Some(clave);
-                    }
-                    _ => {}
-                }
-            }
-        };
+struct Cab { capa: String, f70: i64, a: Vec<(String, String)> }
+struct Cara3 { capa: String, a: Vec<(String, String)>, q: [f64; 12], q9: bool }
+
+enum Ev {
+    Seccion(String),
+    FinSeccion,
+    Poly(Box<Cab>),
+    V(f64, f64, f64),
+    F(i32, i32, i32, i32),
+    Fin,
+    Cara(Box<Cara3>),
+}
+
+const BLOQUE: usize = 32 << 20;
+
+/// ¿empieza una entidad en la línea que comienza en `i`? (línea «0» y la siguiente empieza por una letra)
+fn es_inicio(b: &[u8], i: usize) -> bool {
+    let fin = match b[i..].iter().position(|&c| c == b'\n') { Some(k) => i + k, None => return false };
+    if b[i..fin].trim_ascii() != b"0" { return false; }
+    b.get(fin + 1..).and_then(|r| r.iter().find(|c| !c.is_ascii_whitespace())).map_or(false, |c| c.is_ascii_alphabetic())
+}
+
+/// último inicio de entidad en `b` (posición del principio de su línea «0»), mirando como mucho los últimos 8 MB
+fn ultimo_inicio(b: &[u8]) -> Option<usize> {
+    let tope = b.len().saturating_sub(8 << 20);
+    let mut j = b.len();
+    while j > tope {
+        let k = b[..j].iter().rposition(|&c| c == b'\n')?;
+        if k + 1 < b.len() && es_inicio(b, k + 1) && k + 1 > 0 { return Some(k + 1); }
+        j = k;
     }
+    None
+}
 
-    let par = |c: i64, v: &[u8], e: &mut Option<Ent>, app: &mut String, sec: &mut String, espera: &mut bool| {
-        if c == 2 && *espera { *sec = txt(v); *espera = false; return; }
-        let Some(x) = e.as_mut() else { return };
-        match c {
-            8 => x.capa = txt(v),
-            70 => x.f70 = ent(v),
-            71 => x.i[0] = ent(v),
-            72 => x.i[1] = ent(v),
-            73 => x.i[2] = ent(v),
-            74 => x.i[3] = ent(v),
-            1001 => *app = txt(v).to_uppercase(),
-            _ => {
-                if x.t == 4 && ((10..=13).contains(&c) || (20..=23).contains(&c) || (30..=33).contains(&c)) {
-                    let k = (3 * (c % 10) + (c / 10 - 1)) as usize;
-                    x.q[k] = num(v);
-                    if k >= 9 { x.q9 = true; }
-                } else if c == 10 { x.x = num(v); }
-                else if c == 20 { x.y = num(v); }
-                else if c == 30 { x.z = num(v); }
-                else if (1000..1072).contains(&c) && !app.is_empty() && !x.a.iter().any(|(k, _)| k == app) { x.a.push((app.clone(), txt(v))); }
+/// Analiza un bloque que empieza en una línea de código.
+fn lexa(b: &[u8]) -> Vec<Ev> {
+    let mut out = Vec::with_capacity(b.len() / 120);
+    // entidad abierta: 0 nada, 1 POLYLINE, 2 VERTEX, 3 SEQEND, 4 3DFACE, 5 SECTION
+    let mut k = 0u8;
+    let (mut capa, mut f70, mut idx, mut xyz, mut q, mut q9) = (String::new(), 0i64, [0i64; 4], [0f64; 3], [0f64; 12], false);
+    let mut at: Vec<(String, String)> = Vec::new();
+    let mut app = String::new();
+    let cierra = |out: &mut Vec<Ev>, k: u8, capa: &mut String, f70: i64, idx: [i64; 4], xyz: [f64; 3], q: [f64; 12], q9: bool, at: &mut Vec<(String, String)>| {
+        match k {
+            1 => out.push(Ev::Poly(Box::new(Cab { capa: std::mem::take(capa), f70, a: std::mem::take(at) }))),
+            2 => {
+                if f70 & 64 != 0 { out.push(Ev::V(xyz[0], xyz[1], xyz[2])); }
+                else if f70 & 128 != 0 { out.push(Ev::F(idx[0].unsigned_abs() as i32, idx[1].unsigned_abs() as i32, idx[2].unsigned_abs() as i32, idx[3].unsigned_abs() as i32)); }
             }
+            3 => out.push(Ev::Fin),
+            4 => out.push(Ev::Cara(Box::new(Cara3 { capa: std::mem::take(capa), a: std::mem::take(at), q, q9 }))),
+            _ => {}
         }
     };
+    let mut i = 0;
+    let n = b.len();
+    while i < n {
+        let Some(j) = b[i..].iter().position(|&c| c == b'\n') else { break };
+        let codigo = ent(&b[i..i + j]);
+        let v0 = i + j + 1;
+        let fin = b[v0..].iter().position(|&c| c == b'\n').map_or(n, |k| v0 + k);
+        let v = &b[v0..fin];
+        i = fin + 1;
+        match codigo {
+            0 => {
+                cierra(&mut out, k, &mut capa, f70, idx, xyz, q, q9, &mut at);
+                let nom = v.trim_ascii();
+                k = match nom { b"POLYLINE" => 1, b"VERTEX" => 2, b"SEQEND" => 3, b"3DFACE" => 4, b"SECTION" => 5, _ => 0 };
+                if nom == b"ENDSEC" { out.push(Ev::FinSeccion); }
+                capa.clear(); f70 = 0; idx = [0; 4]; xyz = [0.0; 3]; q = [0.0; 12]; q9 = false; at.clear(); app.clear();
+            }
+            _ if k == 0 => {}
+            2 if k == 5 => { out.push(Ev::Seccion(txt(v))); k = 0; }
+            10 => { xyz[0] = num(v); if k == 4 { q[0] = xyz[0]; } }
+            20 => { xyz[1] = num(v); if k == 4 { q[1] = xyz[1]; } }
+            30 => { xyz[2] = num(v); if k == 4 { q[2] = xyz[2]; } }
+            70 => f70 = ent(v),
+            71..=74 => idx[(codigo - 71) as usize] = ent(v),
+            _ if k == 2 || k == 3 => {}
+            11..=13 | 21..=23 | 31..=33 if k == 4 => { let x = (3 * (codigo % 10) + (codigo / 10 - 1)) as usize; q[x] = num(v); if x >= 9 { q9 = true; } }
+            8 => capa = txt(v),
+            1001 => app = txt(v).to_uppercase(),
+            1000..=1071 => { if !app.is_empty() && !at.iter().any(|(x, _)| *x == app) { at.push((app.clone(), txt(v))); } }
+            _ => {}
+        }
+    }
+    cierra(&mut out, k, &mut capa, f70, idx, xyz, q, q9, &mut at);
+    out
+}
 
-    loop {
-        let n = fich.read(&mut buf).map_err(|e| format!("error de lectura: {e}"))?;
-        if n == 0 { break; }
-        leido += n as u64;
-        resto.extend_from_slice(&buf[..n]);
-        let mut i = 0;
-        while let Some(j) = resto[i..].iter().position(|&b| b == b'\n') {
-            let mut lin = &resto[i..i + j];
-            if lin.last() == Some(&b'\r') { lin = &lin[..lin.len() - 1]; }
-            i += j + 1;
-            match codigo.take() {
-                None => codigo = Some(ent(lin)),
-                Some(0) => {
-                    cierra!();
-                    if !sigue { return Ok(caras); }
-                    let t = txt(lin);
-                    match t.as_str() {
-                        "SECTION" => espera_nombre = true,
-                        "ENDSEC" => sec.clear(),
-                        _ => {
-                            app.clear();
-                            let k = match t.as_str() { "POLYLINE" => 1, "VERTEX" => 2, "SEQEND" => 3, "3DFACE" => 4, _ => 0 };
-                            if k != 0 { e = Some(Ent { t: k, ..Default::default() }); }
-                        }
+fn meta(capa: String, a: Vec<(String, String)>) -> Cruda {
+    Cruda { id: attr(&a, "ID").trim().to_string(), mina: attr(&a, "MINA").trim().to_string(), cutoff: attr(&a, "CUTOFF").trim().to_string(), capa, attrs: a, ..Default::default() }
+}
+
+struct Poly { meta: Cruda, v: Vec<f64>, f: Vec<i32> }
+
+/// Aplica los sucesos en orden: arma las POLYFACE y agrupa las 3DFACE.
+struct Maquina { sec: String, poly: Option<Poly>, t3: Teselas, ult: Option<String>, caras: u64 }
+
+impl Maquina {
+    fn ev(&mut self, e: Ev, emite: &mut dyn FnMut(Cruda) -> bool) -> bool {
+        match e {
+            Ev::Seccion(s) => self.sec = s,
+            Ev::FinSeccion => self.sec.clear(),
+            Ev::Poly(c) => {
+                self.poly = if c.f70 & 64 != 0 && self.sec == "ENTITIES" { Some(Poly { meta: meta(c.capa, c.a), v: Vec::new(), f: Vec::new() }) } else { None };
+            }
+            Ev::V(x, y, z) => if let Some(p) = self.poly.as_mut() { p.v.extend_from_slice(&[x, y, z]); },
+            Ev::F(a, b, c, d) => if let Some(p) = self.poly.as_mut() {
+                if a != 0 && b != 0 && c != 0 { p.f.extend_from_slice(&[a - 1, b - 1, c - 1]); self.caras += 1; }
+                if a != 0 && c != 0 && d != 0 && d != c { p.f.extend_from_slice(&[a - 1, c - 1, d - 1]); self.caras += 1; }
+            },
+            Ev::Fin => {
+                if let Some(p) = self.poly.take() {
+                    let nv = (p.v.len() / 3) as i32;
+                    if !p.f.is_empty() && p.f.iter().all(|&i| i >= 0 && i < nv) {
+                        let mut m = p.meta;
+                        m.p = p.v;
+                        m.f = p.f;
+                        return emite(m);
                     }
                 }
-                Some(c) => par(c, lin, &mut e, &mut app, &mut sec, &mut espera_nombre),
+            }
+            Ev::Cara(c) => {
+                if self.sec != "ENTITIES" { return true; }
+                let (q, q9) = (c.q, c.q9);
+                let m = meta(c.capa, c.a);
+                let clave = if !m.id.is_empty() { format!("i:{}", m.id) } else {
+                    let (cx, cy) = ((q[0] + q[3] + q[6]) / 3.0, (q[1] + q[4] + q[7]) / 3.0);
+                    format!("c:{}|{},{}", m.capa, (cx / TESELA_3DF).floor(), (cy / TESELA_3DF).floor())
+                };
+                if let Some(u) = self.ult.take() {
+                    if u != clave && u.starts_with("i:") && self.t3.c.get(&u).map_or(false, |b| b.v.len() / 9 >= 5000) && !self.t3.vacia(&u, emite) { return false; }
+                }
+                let b = self.t3.c.entry(clave.clone()).or_insert_with(|| Cubo { meta: m, v: Vec::new() });
+                b.v.extend_from_slice(&q[..9]);
+                let mut n = 1;
+                if q9 && (q[9] != q[6] || q[10] != q[7] || q[11] != q[8]) {
+                    b.v.extend_from_slice(&[q[0], q[1], q[2], q[6], q[7], q[8], q[9], q[10], q[11]]);
+                    n = 2;
+                }
+                let lleno = b.v.len() / 9 >= LIM;
+                self.t3.total += n;
+                self.caras += n as u64;
+                if lleno && !self.t3.vacia(&clave, emite) { return false; }
+                if self.t3.total > TOPE_BUFFER && !self.t3.vacia_todo(emite) { return false; }
+                self.ult = Some(clave);
             }
         }
-        resto.drain(..i);
-        prog(leido as f64 / largo as f64);
+        true
     }
-    if let (Some(c), false) = (codigo, resto.is_empty()) {
-        let lin = resto.clone();
-        if c != 0 { par(c, &lin, &mut e, &mut app, &mut sec, &mut espera_nombre); }
-    }
-    cierra!();
-    if sigue { t3.vacia_todo(emite); }
-    Ok(caras)
+}
+
+/// Lee un DXF en todos los núcleos. `prog(fracción)` se llama de vez en cuando. Devuelve el nº de caras leídas.
+pub fn leer_dxf(ruta: &std::path::Path, prog: &(dyn Fn(f64) + Sync), emite: &mut dyn FnMut(Cruda) -> bool) -> Res<u64> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, sync_channel};
+    use std::sync::Mutex;
+    let mut fich = File::open(ruta).map_err(|e| format!("no se puede abrir: {e}"))?;
+    let largo = fich.metadata().map(|m| m.len()).unwrap_or(0).max(1);
+    let hilos = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 16);
+    let para = AtomicBool::new(false);
+    let mut maq = Maquina { sec: String::new(), poly: None, t3: Teselas { c: HashMap::new(), total: 0 }, ult: None, caras: 0 };
+    let mut error: Option<String> = None;
+    let (tx_b, rx_b) = sync_channel::<(u64, Vec<u8>, u64)>(hilos);
+    let rx_b = Mutex::new(rx_b);
+    let (tx_e, rx_e) = channel::<(u64, Vec<Ev>, u64)>();
+    std::thread::scope(|s| {
+        // lector: bloques cortados en el principio de una entidad
+        let lector = s.spawn(|| -> Res<()> {
+            let tx_b = tx_b;
+            let mut resto: Vec<u8> = Vec::new();
+            let (mut seq, mut leido) = (0u64, 0u64);
+            loop {
+                if para.load(Ordering::Relaxed) { return Ok(()); }
+                let mut b = std::mem::take(&mut resto);
+                let ini = b.len();
+                b.resize(ini + BLOQUE, 0);
+                let mut k = 0;
+                while ini + k < b.len() {
+                    let r = fich.read(&mut b[ini + k..]).map_err(|e| format!("error de lectura: {e}"))?;
+                    if r == 0 { break; }
+                    k += r;
+                }
+                b.truncate(ini + k);
+                leido += k as u64;
+                if k == 0 {
+                    if !b.is_empty() { let _ = tx_b.send((seq, b, leido)); }
+                    return Ok(());
+                }
+                // se corta en el último inicio de entidad; lo que sigue va al bloque siguiente
+                if let Some(c) = ultimo_inicio(&b).filter(|&c| c > 0) { resto = b.split_off(c); }
+                if tx_b.send((seq, b, leido)).is_err() { return Ok(()); }
+                seq += 1;
+            }
+        });
+        for _ in 0..hilos {
+            let (rx_b, tx_e) = (&rx_b, tx_e.clone());
+            s.spawn(move || loop {
+                let Ok((seq, b, leido)) = ({ let r = rx_b.lock().unwrap(); r.recv() }) else { break };
+                if tx_e.send((seq, lexa(&b), leido)).is_err() { break; }
+            });
+        }
+        drop(tx_e);
+        // aplica los sucesos en orden
+        let mut pendientes: std::collections::BTreeMap<u64, (Vec<Ev>, u64)> = Default::default();
+        let mut sig = 0u64;
+        'fuera: for (seq, evs, leido) in rx_e.iter() {
+            pendientes.insert(seq, (evs, leido));
+            while let Some((evs, leido)) = pendientes.remove(&sig) {
+                for e in evs { if !maq.ev(e, emite) { para.store(true, Ordering::Relaxed); break 'fuera; } }
+                prog(leido as f64 / largo as f64);
+                sig += 1;
+            }
+        }
+        para.store(true, Ordering::Relaxed);
+        // vacía los canales para que el lector y los hilos terminen
+        drop(rx_b.lock().map(|r| while r.try_recv().is_ok() {}));
+        if let Ok(Err(e)) = lector.join() { error = Some(e); }
+    });
+    if let Some(e) = error { return Err(e); }
+    if !para.load(std::sync::atomic::Ordering::Relaxed) || maq.poly.is_none() { maq.t3.vacia_todo(emite); }
+    Ok(maq.caras)
 }
 
 /* ---------------------------------- .tridb (SQLite por ventanas) ---------------------------------- */
