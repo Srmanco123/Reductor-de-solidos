@@ -78,6 +78,7 @@ fn ent(v: &[u8]) -> i64 { std::str::from_utf8(v).ok().and_then(|s| s.trim().pars
 fn txt(v: &[u8]) -> String { v.iter().map(|&b| b as char).collect::<String>().trim().to_string() } // latin1
 
 /// Lee un DXF. `prog(fracción)` se llama de vez en cuando. Devuelve el nº de caras leídas.
+#[allow(unused_assignments)] // la última expansión de `cierra!` deja valores que ya no se leen
 pub fn leer_dxf(ruta: &std::path::Path, prog: &dyn Fn(f64), emite: &mut dyn FnMut(Cruda) -> bool) -> Res<u64> {
     let mut fich = File::open(ruta).map_err(|e| format!("no se puede abrir: {e}"))?;
     let largo = fich.metadata().map(|m| m.len()).unwrap_or(0).max(1);
@@ -156,7 +157,7 @@ pub fn leer_dxf(ruta: &std::path::Path, prog: &dyn Fn(f64), emite: &mut dyn FnMu
         };
     }
 
-    let mut par = |c: i64, v: &[u8], e: &mut Option<Ent>, app: &mut String, sec: &mut String, espera: &mut bool| {
+    let par = |c: i64, v: &[u8], e: &mut Option<Ent>, app: &mut String, sec: &mut String, espera: &mut bool| {
         if c == 2 && *espera { *sec = txt(v); *espera = false; return; }
         let Some(x) = e.as_mut() else { return };
         match c {

@@ -158,7 +158,7 @@ fn atiende(a: &App, p: &Pet) -> Resp {
         }
         "elegirCarpeta" => {
             if a.dialogo.swap(true, Ordering::SeqCst) { return Resp::json("{\"ruta\":\"\"}".into()); }
-            let r = plataforma::elegir_carpeta(p.q.get("titulo").map(|x| x.as_str()).unwrap_or("Elige la carpeta"));
+            let r = plataforma::elegir_carpeta(p.q.get("titulo").map(|x| x.as_str()).unwrap_or("Elige la carpeta"), p.q.get("inicial").map(|x| x.as_str()).unwrap_or(""));
             a.dialogo.store(false, Ordering::SeqCst);
             Resp::json(format!("{{\"ruta\":{}}}", json::s(&r.unwrap_or_default())))
         }
@@ -205,6 +205,7 @@ fn vigila_recursos(a: Arc<App>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 { plataforma::consola(); }
     if args.len() >= 3 && args[1] == "--info" {
         let txt = match std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|raw| archivo::informe(&args[2], &raw)) { Ok(t) => t, Err(e) => format!("error: {e}\n") };
         let salida = format!("{}.info.txt", args[2]);

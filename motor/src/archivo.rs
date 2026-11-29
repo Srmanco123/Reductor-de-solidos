@@ -7,7 +7,8 @@
 //! - El contenido se corta en trozos por su propio contenido (CDC, ~128 KiB): dos ficheros que comparten
 //!   partes dan los mismos trozos aunque estén desplazadas.
 //! - Cada trozo se identifica por su SHA-256; los que ya están en la biblioteca no se vuelven a guardar.
-//! - Los trozos nuevos se agrupan en segmentos y se comprimen con Zstandard (nivel 19, ventana larga).
+//! - Los trozos nuevos se agrupan en segmentos de 16 MiB y se comprimen con Zstandard (nivel 19), varios a la vez
+//!   en todos los núcleos.
 //! - Al terminar se **verifica** leyendo de la biblioteca y comparando el SHA-256 del contenido.
 //!
 //! Restaurar devuelve el contenido idéntico. Un fichero Snappy se vuelve a comprimir con Snappy: Deswik
@@ -39,7 +40,9 @@ const MIN: usize = 32 << 10;
 const MAX: usize = 512 << 10;
 const MASCARA: u64 = (1 << 17) - 1;
 /// datos nuevos por segmento antes de comprimir
-const SEGMENTO: usize = 32 << 20;
+const SEGMENTO: usize = 16 << 20;
+/// nivel de Zstandard
+const NIVEL: i32 = 19;
 /// tamaño máximo de un paquete
 const PAQUETE: u64 = 1 << 30;
 /// lo que se lee de una vez de un fichero que no cabe en memoria
@@ -112,18 +115,12 @@ impl Bib {
         Ok(Bib { dir: dir.to_path_buf(), trozos, paq, paq_tam })
     }
 
-    /// comprime y guarda un segmento de trozos nuevos; devuelve los bytes escritos
-    fn guarda_segmento(&mut self, datos: &[u8], lista: &[(Sha, u32, u32)]) -> Res<u64> {
-        if lista.is_empty() { return Ok(0); }
-        let mut enc = zstd::stream::Encoder::new(Vec::with_capacity(datos.len() / 3), 19).map_err(fe)?;
-        let _ = enc.long_distance_matching(true);
-        let _ = enc.window_log(26);
-        enc.write_all(datos).map_err(fe)?;
-        let comp = enc.finish().map_err(fe)?;
+    /// guarda un segmento ya comprimido y apunta sus trozos en el índice
+    fn escribe_segmento(&mut self, comp: &[u8], lista: &[(Sha, u32, u32)]) -> Res<()> {
         if self.paq_tam > 0 && self.paq_tam + comp.len() as u64 > PAQUETE { self.paq += 1; self.paq_tam = 0; }
         let mut f = OpenOptions::new().create(true).append(true).open(ruta_paq(&self.dir, self.paq)).map_err(fe)?;
         let pos = f.metadata().map_err(fe)?.len();
-        f.write_all(&comp).map_err(|e| format!("no se pudo escribir en la biblioteca: {e}"))?;
+        f.write_all(comp).map_err(|e| format!("no se pudo escribir en la biblioteca: {e}"))?;
         f.sync_all().map_err(fe)?;
         self.paq_tam = pos + comp.len() as u64;
         let mut idx = Vec::with_capacity(lista.len() * 56);
@@ -139,30 +136,79 @@ impl Bib {
         }
         let mut fi = OpenOptions::new().create(true).append(true).open(self.dir.join("trozos.idx")).map_err(fe)?;
         fi.write_all(&idx).map_err(fe)?;
-        fi.sync_all().map_err(fe)?;
-        Ok(comp.len() as u64)
+        fi.sync_all().map_err(fe)
     }
 }
 
-/// Corta `datos` en trozos y guarda los nuevos. `resto` son los bytes del final que aún no se pueden cortar.
+type Lote = (Vec<u8>, Vec<(Sha, u32, u32)>);
+
+/// Hilos que comprimen segmentos en paralelo. Los resultados llegan en cualquier orden: da igual, porque cada
+/// trozo apunta a la posición de su segmento.
+struct Compresores {
+    tx: Option<std::sync::mpsc::SyncSender<Lote>>,
+    rx: std::sync::mpsc::Receiver<Res<Lote>>,
+    vuelo: usize,
+    max: usize,
+}
+
+impl Compresores {
+    fn nuevo() -> Compresores {
+        let n = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1).clamp(1, 16);
+        let (tx, rx_t) = std::sync::mpsc::sync_channel::<Lote>(n);
+        let (tx_r, rx) = std::sync::mpsc::channel::<Res<Lote>>();
+        let rx_t = Arc::new(Mutex::new(rx_t));
+        for _ in 0..n {
+            let (rx_t, tx_r) = (rx_t.clone(), tx_r.clone());
+            std::thread::spawn(move || loop {
+                let Ok((datos, lista)) = ({ let r = rx_t.lock().unwrap(); r.recv() }) else { break };
+                let r = zstd::bulk::compress(&datos, NIVEL).map(|c| (c, lista)).map_err(|e| format!("error al comprimir: {e}"));
+                if tx_r.send(r).is_err() { break; }
+            });
+        }
+        Compresores { tx: Some(tx), rx, vuelo: 0, max: 2 * n }
+    }
+}
+
+/// Corta el contenido en trozos y manda a comprimir los nuevos.
 struct Cortador<'a> {
     bib: &'a mut Bib,
     lista: Vec<(Sha, u32)>,
     seg: Vec<u8>,
     seg_lista: Vec<(Sha, u32, u32)>,
-    en_seg: HashMap<Sha, ()>,
+    /// trozos de este fichero ya mandados a comprimir (aún pueden no estar en el índice)
+    pendientes: std::collections::HashSet<Sha>,
+    comp: Compresores,
     nuevo: u64,
     repetido: u64,
     total: Sha256,
 }
 
 impl<'a> Cortador<'a> {
-    fn nuevo(bib: &'a mut Bib) -> Self { Cortador { bib, lista: Vec::new(), seg: Vec::new(), seg_lista: Vec::new(), en_seg: HashMap::new(), nuevo: 0, repetido: 0, total: Sha256::new() } }
+    fn nuevo(bib: &'a mut Bib) -> Self {
+        Cortador { bib, lista: Vec::new(), seg: Vec::new(), seg_lista: Vec::new(), pendientes: Default::default(), comp: Compresores::nuevo(), nuevo: 0, repetido: 0, total: Sha256::new() }
+    }
+    /// escribe un segmento que ya está comprimido
+    fn recibe(&mut self) -> Res<()> {
+        let (c, l) = self.comp.rx.recv().map_err(|_| "los hilos de compresión se han parado".to_string())??;
+        self.comp.vuelo -= 1;
+        self.bib.escribe_segmento(&c, &l)?;
+        self.nuevo += c.len() as u64;
+        Ok(())
+    }
     fn vacia(&mut self) -> Res<()> {
-        self.nuevo += self.bib.guarda_segmento(&self.seg, &self.seg_lista)?;
-        self.seg.clear();
-        self.seg_lista.clear();
-        self.en_seg.clear();
+        if !self.seg_lista.is_empty() {
+            let lote = (std::mem::replace(&mut self.seg, Vec::with_capacity(SEGMENTO + MAX)), std::mem::take(&mut self.seg_lista));
+            self.comp.tx.as_ref().unwrap().send(lote).map_err(|_| "los hilos de compresión se han parado".to_string())?;
+            self.comp.vuelo += 1;
+        }
+        while self.comp.vuelo >= self.comp.max { self.recibe()?; }
+        Ok(())
+    }
+    /// manda lo que quede y espera a que todo esté escrito
+    fn termina(&mut self) -> Res<()> {
+        self.vacia()?;
+        self.comp.tx = None;
+        while self.comp.vuelo > 0 { self.recibe()?; }
         Ok(())
     }
     /// devuelve cuántos bytes de `b` se han consumido
@@ -174,10 +220,10 @@ impl<'a> Cortador<'a> {
             let t = &b[o..o + n];
             self.total.update(t);
             let s: Sha = Sha256::digest(t).into();
-            if self.bib.trozos.contains_key(&s) || self.en_seg.contains_key(&s) { self.repetido += n as u64; } else {
+            if self.bib.trozos.contains_key(&s) || self.pendientes.contains(&s) { self.repetido += n as u64; } else {
                 self.seg_lista.push((s, self.seg.len() as u32, n as u32));
                 self.seg.extend_from_slice(t);
-                self.en_seg.insert(s, ());
+                self.pendientes.insert(s);
                 if self.seg.len() >= SEGMENTO { self.vacia()?; }
             }
             self.lista.push((s, n as u32));
@@ -206,7 +252,13 @@ pub struct Entrada {
 }
 
 fn lee_manifiesto(p: &Path, con_trozos: bool) -> Res<(Entrada, Vec<(Sha, u32)>)> {
-    let b = std::fs::read(p).map_err(fe)?;
+    // para la lista basta la cabecera: la lista de trozos de un fichero grande ocupa decenas de MB
+    let b = if con_trozos { std::fs::read(p).map_err(fe)? } else {
+        let mut v = vec![0u8; 16 << 10];
+        let n = File::open(p).and_then(|mut f| f.read(&mut v)).map_err(fe)?;
+        v.truncate(n);
+        v
+    };
     let Some(k) = b.windows(2).position(|w| w == b"\n\n") else { return Err("manifiesto dañado".into()) };
     let cab = String::from_utf8_lossy(&b[..k]);
     let mut e = Entrada { man: p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), ..Default::default() };
@@ -342,7 +394,7 @@ fn archiva(bib: &mut Bib, ruta: &Path, t: &Trabajo) -> Res<Entrada> {
             }
             tam_plano = leido;
         }
-        c.vacia()?;
+        c.termina()?;
         sha_plano = hex(&c.total.clone().finalize());
         nuevo = c.nuevo;
         repetido = c.repetido;
@@ -391,6 +443,8 @@ fn restaura(bib: &Bib, man: &str, destino: &Path, t: &Trabajo) -> Res<PathBuf> {
             if hex(&h.finalize()) != e.sha_plano { return Err("el contenido restaurado no coincide con el archivado: la biblioteca está dañada".into()); }
             let mut out = Vec::with_capacity(plano.len() / 3);
             snappy::enmarca(&plano, &mut out);
+            *t.fase.lock().unwrap() = "verificando".into();
+            if snappy::framed(&out)? != plano { return Err("error al volver a comprimir el .duf: no se ha guardado".into()); }
             std::fs::write(&tmp, &out).map_err(|x| format!("no se pudo escribir: {x}"))?;
         } else {
             let mut w = std::io::BufWriter::with_capacity(4 << 20, File::create(&tmp).map_err(|x| format!("no se pudo escribir: {x}"))?);
@@ -456,7 +510,9 @@ pub fn api(e: &Estado, api: &str, p: &Pet) -> Resp {
             let trabajo = format!("{{\"activo\":{},\"fase\":{},\"fichero\":{},\"hecho\":{},\"total\":{},\"resultados\":[{}]}}", t.activo.load(Ordering::Relaxed), json::s(&t.fase.lock().unwrap()), json::s(&t.fichero.lock().unwrap()), t.hecho.load(Ordering::Relaxed), t.total.load(Ordering::Relaxed), t.resultados.lock().unwrap().join(","));
             if dir.is_empty() { return Resp::json(format!("{{\"dir\":\"\",\"valida\":false,\"error\":\"\",\"ficheros\":[],\"tamOrig\":0,\"tamBib\":0,\"trabajo\":{trabajo}}}")); }
             let d = Path::new(&dir);
-            let (valida, error) = if d.join("biblioteca.txt").exists() { (true, String::new()) } else if !d.is_dir() { (false, "la carpeta no existe".to_string()) } else { (false, String::new()) };
+            let (valida, error) = if d.join("biblioteca.txt").exists() { (true, String::new()) } else if !d.is_dir() { (false, "la carpeta ya no existe: elige otra".to_string()) }
+                else if std::fs::read_dir(d).map_or(false, |mut x| x.next().is_some()) { (false, "esta carpeta tiene otras cosas y no es una biblioteca: elige una carpeta vacía o una biblioteca ya creada".to_string()) }
+                else { (false, String::new()) };
             let fs = if valida { lista(d) } else { Vec::new() };
             Resp::json(format!("{{\"dir\":{},\"valida\":{valida},\"error\":{},\"ficheros\":[{}],\"tamOrig\":{},\"tamBib\":{},\"trabajo\":{trabajo}}}", json::s(&dir), json::s(&error), fs.iter().map(entrada_json).collect::<Vec<_>>().join(","), fs.iter().map(|x| x.tam).sum::<u64>(), if valida { tam_biblioteca(d) } else { 0 }))
         }

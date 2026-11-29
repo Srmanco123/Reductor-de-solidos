@@ -203,7 +203,7 @@ pub fn dxf(s: &[Solido], ruta: &Path, n: &AtomicU64) -> Res<()> {
         if !hay_id { xd = format!("1001\nID\n1000\n{}\n", sol.id.replace(['\r', '\n'], " ")) + &xd; }
         // se juntan las partes del sólido y se trocea si pasa de 32 000 vértices (límite de la POLYFACE)
         let mut trozo: Vec<([f64; 3], [f64; 3], [f64; 3])> = Vec::new();
-        let mut vacia = |w: &mut Cuenta<BufWriter<File>>, tr: &mut Vec<([f64; 3], [f64; 3], [f64; 3])>, b: &mut String| -> Res<()> {
+        let vacia = |w: &mut Cuenta<BufWriter<File>>, tr: &mut Vec<([f64; 3], [f64; 3], [f64; 3])>, b: &mut String| -> Res<()> {
             if tr.is_empty() { return Ok(()); }
             // vértices únicos del trozo
             let mut mapa: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();

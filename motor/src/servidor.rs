@@ -36,7 +36,7 @@ pub fn sirve(l: TcpListener, puerto: u16, m: Arc<Manejador>) {
     for c in l.incoming() {
         let Ok(c) = c else { continue };
         let m = m.clone();
-        let _ = std::thread::Builder::new().stack_size(1 << 20).spawn(move || { let _ = atiende(c, puerto, &*m); });
+        let _ = std::thread::Builder::new().stack_size(4 << 20).spawn(move || { let _ = atiende(c, puerto, &*m); });
     }
 }
 

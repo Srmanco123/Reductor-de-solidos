@@ -215,6 +215,7 @@ pub struct Solido {
 }
 
 /// Un .duf descomprimido con su índice.
+#[allow(dead_code)]
 pub struct Abierto {
     dec: Vec<u8>,
     idx: Vec<Rec>,
@@ -269,7 +270,6 @@ pub fn abrir(raw: &[u8]) -> Res<Abierto> {
 }
 
 impl Abierto {
-    pub fn bytes(&self) -> usize { self.dec.len() }
 
     /// Nº de sólidos de las capas marcadas.
     pub fn cuenta(&self, marcadas: &HashSet<[u8; 16]>) -> usize {

@@ -45,10 +45,19 @@ Para estos casos sigue sirviendo `Reductor_solidos_8.exe`.
 
 ### Sin probar en Windows
 
-El `.exe` se compila en Linux y **no se ha podido ejecutar en Windows** (ni en Wine). La lógica (lectores,
-reducción, exportación, archivado y la página) está probada con el mismo código compilado para Linux. Lo
-propio de Windows —abrir la ventana, los diálogos de elegir ficheros y carpetas, y el monitor— está sin probar.
-Si algo falla, el motivo queda en `%LOCALAPPDATA%\Reductor_solidos\registro.txt`.
+El `.exe` se compila en Linux y **no se ha podido ejecutar en Windows** (Wine no arranca en el entorno de
+compilación). La lógica (lectores, reducción, exportación, archivado y la página) está probada con el mismo
+código compilado para Linux. Lo propio de Windows —abrir la ventana, los diálogos de elegir ficheros y
+carpetas, y el monitor— está sin probar. Si algo falla, el motivo queda en
+`%LOCALAPPDATA%\Reductor_solidos\registro.txt`.
+
+Para probar sin ventana, desde una consola (`cmd`):
+
+```bash
+Reductor_solidos.exe --servidor
+```
+
+escribe la dirección de la página; ábrela en el navegador. El programa sigue en marcha hasta que se cierre la consola.
 
 El lector de `.duf` procede de MinePlanner, donde se comprobó con ficheros reales; aquí no se ha podido probar
 con ninguno. Si un `.duf` no se lee bien:
@@ -89,7 +98,8 @@ lee `.dxf` y `.tridb` y exporta solo JSON.
 
 1. Si el fichero es Snappy framed (los `.duf`), se descomprime para ver su contenido real.
 2. El contenido se corta en trozos por su propio contenido (~128 KiB); cada trozo se identifica por su SHA-256.
-3. Los trozos que ya están en la biblioteca no se vuelven a guardar; los nuevos se comprimen con Zstandard.
+3. Los trozos que ya están en la biblioteca no se vuelven a guardar; los nuevos se comprimen con Zstandard
+   (nivel 19) en todos los núcleos.
 4. Se verifica leyendo de la biblioteca y comparando el SHA-256.
 
 Al restaurar, un fichero normal sale idéntico byte a byte. Un `.duf` sale con el mismo contenido pero vuelto a

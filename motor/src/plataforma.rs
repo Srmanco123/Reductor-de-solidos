@@ -38,13 +38,17 @@ mod so {
     use std::ffi::c_void;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Foundation::{FILETIME, HWND};
-    use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::System::Console::{AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
-    use windows_sys::Win32::UI::Shell::{SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW};
+    use windows_sys::Win32::UI::Shell::{SHBrowseForFolderW, SHCreateItemFromParsingName, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
     fn w(s: &str) -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() }
@@ -70,6 +74,8 @@ mod so {
 
     /// `filtro`: pares «texto\0patrones\0» terminados en otro \0.
     pub fn elegir_ficheros_de(filtro: &str, titulo: &str) -> Vec<String> {
+        // los diálogos del Explorador necesitan COM en este hilo
+        unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         let mut buf = vec![0u16; 1 << 16];
         let filtro: Vec<u16> = filtro.encode_utf16().collect();
         let titulo = w(titulo);
@@ -95,8 +101,72 @@ mod so {
         partes[1..].iter().map(|n| dir.join(n).to_string_lossy().into_owned()).collect()
     }
 
-    /// Selector de carpetas.
-    pub fn elegir_carpeta(titulo: &str) -> Option<String> {
+    /// método `i` de la tabla virtual de un objeto COM
+    unsafe fn metodo<T: Copy>(o: *mut c_void, i: usize) -> T {
+        let vt = *(o as *const *const *const c_void);
+        std::mem::transmute_copy::<*const c_void, T>(&*vt.add(i))
+    }
+    type FLibera = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    /// Selector de carpetas moderno (IFileOpenDialog). Err si no se ha podido usar; Ok(None) si se cancela.
+    fn carpeta_moderna(titulo: &str, inicial: &str) -> Result<Option<String>, ()> {
+        type FMostrar = unsafe extern "system" fn(*mut c_void, HWND) -> i32;
+        type FLeeOp = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+        type FPonOp = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+        type FPonCarpeta = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+        type FPonTitulo = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+        type FResultado = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+        type FNombre = unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32;
+        // IFileOpenDialog: IUnknown (0-2), Show 3, SetOptions 9, GetOptions 10, SetFolder 12, SetTitle 17, GetResult 20
+        // IShellItem: GetDisplayName 5
+        const CLSID_DIALOGO: GUID = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_60F82A20AEF7);
+        const IID_DIALOGO: GUID = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D969532D960);
+        const IID_ELEMENTO: GUID = GUID::from_u128(0x43826D1E_E718_42EE_BC55_A1E261C37BFE);
+        const FOS_PICKFOLDERS: u32 = 0x20;
+        const FOS_FORCEFILESYSTEM: u32 = 0x40;
+        const FOS_PATHMUSTEXIST: u32 = 0x800;
+        const SIGDN_FILESYSPATH: i32 = 0x80058000u32 as i32;
+        const CANCELADO: i32 = 0x800704C7u32 as i32;
+        unsafe {
+            CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let mut d: *mut c_void = std::ptr::null_mut();
+            if CoCreateInstance(&CLSID_DIALOGO, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_DIALOGO, &mut d) < 0 || d.is_null() { return Err(()); }
+            let libera: FLibera = metodo(d, 2);
+            let mut op = 0u32;
+            let _ = metodo::<FLeeOp>(d, 10)(d, &mut op);
+            if metodo::<FPonOp>(d, 9)(d, op | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST) < 0 { libera(d); return Err(()); }
+            let t = w(titulo);
+            let _ = metodo::<FPonTitulo>(d, 17)(d, t.as_ptr());
+            if !inicial.is_empty() && std::path::Path::new(inicial).is_dir() {
+                let mut it: *mut c_void = std::ptr::null_mut();
+                if SHCreateItemFromParsingName(w(inicial).as_ptr(), std::ptr::null_mut(), &IID_ELEMENTO, &mut it) >= 0 && !it.is_null() {
+                    let _ = metodo::<FPonCarpeta>(d, 12)(d, it);
+                    metodo::<FLibera>(it, 2)(it);
+                }
+            }
+            let hr = metodo::<FMostrar>(d, 3)(d, duenio());
+            if hr == CANCELADO { libera(d); return Ok(None); }
+            if hr < 0 { libera(d); return Err(()); }
+            let mut it: *mut c_void = std::ptr::null_mut();
+            if metodo::<FResultado>(d, 20)(d, &mut it) < 0 || it.is_null() { libera(d); return Err(()); }
+            let mut s: *mut u16 = std::ptr::null_mut();
+            let hr = metodo::<FNombre>(it, 5)(it, SIGDN_FILESYSPATH, &mut s);
+            metodo::<FLibera>(it, 2)(it);
+            libera(d);
+            if hr < 0 || s.is_null() { return Err(()); }
+            let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+            let r = de_w(std::slice::from_raw_parts(s, n));
+            CoTaskMemFree(s as *const c_void);
+            Ok(Some(r))
+        }
+    }
+
+    /// Selector de carpetas: el moderno y, si falla, el clásico en árbol.
+    pub fn elegir_carpeta(titulo: &str, inicial: &str) -> Option<String> {
+        match carpeta_moderna(titulo, inicial) {
+            Ok(r) => return r,
+            Err(()) => super::registro("el selector de carpetas moderno no está disponible: se usa el clásico"),
+        }
         unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         let t = w(titulo);
         let mut nombre = [0u16; 260];
@@ -113,6 +183,15 @@ mod so {
         if ok == 0 { return None; }
         let n = ruta.iter().position(|&c| c == 0).unwrap_or(0);
         Some(de_w(&ruta[..n]))
+    }
+
+    /// Escribe en la consola desde la que se lanzó (el programa no tiene consola propia): para --servidor y --info.
+    pub fn consola() {
+        unsafe {
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 { return; }
+            let h = CreateFileW(w("CONOUT$").as_ptr(), GENERIC_WRITE, FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+            if !h.is_null() && h as isize != -1 { SetStdHandle(STD_OUTPUT_HANDLE, h); SetStdHandle(STD_ERROR_HANDLE, h); }
+        }
     }
 
     /// Abre la página en Edge en modo app, con perfil propio. Si no hay Edge, en el navegador por defecto.
@@ -252,7 +331,8 @@ mod so {
     pub fn ram() -> (u64, u64) { (meminfo("MemTotal:"), meminfo("MemAvailable:")) }
     pub fn elegir_ficheros() -> Vec<String> { Vec::new() }
     pub fn elegir_ficheros_de(_filtro: &str, _titulo: &str) -> Vec<String> { Vec::new() }
-    pub fn elegir_carpeta(_titulo: &str) -> Option<String> { None }
+    pub fn elegir_carpeta(_titulo: &str, _inicial: &str) -> Option<String> { None }
+    pub fn consola() {}
     pub fn abre_ventana(_url: &str) {}
     pub fn muestra(_ruta: &str) {}
 

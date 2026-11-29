@@ -21,6 +21,8 @@ const LIM_TESELA_ID: usize = 1_000_000;
 const TOPE_VISTA: u64 = 12_000_000;
 
 /// Una pieza ya preparada: malla base + registro de colapsos + atributos.
+/// (`guid` se guarda para la futura salida .duf)
+#[allow(dead_code)]
 pub struct Pz {
     pub id: String,
     pub capa: String,

@@ -541,6 +541,7 @@ pub fn volumen(p: &[f64], f: &[i32]) -> f64 {
 }
 
 /// Pieza preparada (RED.prepara con e0 = 0): coordenadas relativas a `o`
+#[allow(dead_code)]
 pub struct Pieza {
     pub o: [f64; 3],
     pub p: Vec<f64>,
